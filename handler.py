@@ -16,15 +16,21 @@ Request  (POST /run or /runsync, body {"input": {...}}):
   thinking       bool  use the small LM planner               (default env)
   rewrite_caption bool LM may rewrite caption ("CaptionRewrite") (default False)
   format         str   "mp3" | "wav" | "flac"                 (default "mp3")
+  also_wav       bool  with format "mp3": also save a 16-bit 48 kHz WAV of the
+                       same take, made from the model's full-quality output
+                       (not from the MP3). Key is the MP3 key with .wav.  (default False)
+  mp3_bitrate    str   "128k" | "192k" | "256k" | "320k"      (default "128k")
 
 Response:
-  {"songs": [{"seed": 123, "format": "mp3", "url": "..."} or {"audio_b64": "..."}],
+  {"songs": [{"seed": 123, "format": "mp3", "key": "...", "url": "...",
+              "wav_key": "..." (only with also_wav)} or {"audio_b64": "..."}],
    "seconds": 41.2, "model": "acestep-v15-turbo"}
 """
 
 import base64
 import os
 import shutil
+import subprocess
 import time
 import uuid
 
@@ -138,6 +144,41 @@ R2 = _r2_client()
 MIME = {"mp3": "audio/mpeg", "wav": "audio/wav", "flac": "audio/flac"}
 
 
+MP3_BITRATES = {"128k", "192k", "256k", "320k"}
+
+
+def _ffmpeg(args):
+    subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + args,
+                   check=True, capture_output=True, timeout=180)
+
+
+def _deliver_pair(master, job_dir, bitrate, with_wav):
+    """From one full-quality master, make the MP3 (and a 16-bit WAV) and upload
+    them under one name, so songs/<id>.mp3 and songs/<id>.wav are the same take."""
+    name = uuid.uuid4().hex
+    mp3 = os.path.join(job_dir, name + ".mp3")
+    _ffmpeg(["-i", master, "-codec:a", "libmp3lame", "-ar", "48000", "-b:a", bitrate, mp3])
+    out = {}
+    if R2:
+        key = f"songs/{name}.mp3"
+        R2.upload_file(mp3, R2_BUCKET, key, ExtraArgs={"ContentType": MIME["mp3"]})
+        out = {"key": key, "url": f"{R2_PUBLIC_BASE.rstrip('/')}/{key}" if R2_PUBLIC_BASE else None}
+    else:
+        with open(mp3, "rb") as f:
+            out = {"audio_b64": base64.b64encode(f.read()).decode()}
+    if with_wav and R2:
+        wav = os.path.join(job_dir, name + ".wav")
+        try:
+            _ffmpeg(["-i", master, "-af", "aresample=osf=s16:dither_method=triangular",
+                     "-codec:a", "pcm_s16le", wav])
+            wkey = f"songs/{name}.wav"
+            R2.upload_file(wav, R2_BUCKET, wkey, ExtraArgs={"ContentType": MIME["wav"]})
+            out["wav_key"] = wkey
+        except Exception as e:  # the MP3 still goes out if the WAV fails
+            print(f"[LAF] wav copy failed: {e}", flush=True)
+    return out
+
+
 def _deliver(path, fmt):
     if R2:
         key = f"songs/{uuid.uuid4().hex}.{fmt}"
@@ -157,6 +198,12 @@ def handler(job):
     fmt = inp.get("format", "mp3")
     if fmt not in MIME:
         return {"error": "format must be mp3, wav or flac"}
+    also_wav = bool(inp.get("also_wav", False)) and fmt == "mp3"
+    bitrate = str(inp.get("mp3_bitrate") or "128k").strip().lower()
+    if bitrate not in MP3_BITRATES:
+        bitrate = "128k"
+    # Make a full-quality master first when a WAV copy or another MP3 bitrate is asked for.
+    use_master = fmt == "mp3" and (also_wav or bitrate != "128k")
 
     duration = float(inp.get("duration", 120))
     duration = min(duration, MAX_DURATION) if duration > 0 else -1.0
@@ -179,7 +226,7 @@ def handler(job):
     )
     config = GenerationConfig(
         batch_size=batch,
-        audio_format=fmt,
+        audio_format="wav32" if use_master else fmt,
         use_random_seed=(seed == -1),
         seeds=None if seed == -1 else seed,
     )
@@ -194,7 +241,11 @@ def handler(job):
         songs = []
         for a in result.audios:
             item = {"seed": (a.get("params") or {}).get("seed"), "format": fmt}
-            item.update(_deliver(a["path"], fmt))
+            if use_master:
+                item.update(_deliver_pair(a["path"], job_dir, bitrate, also_wav))
+                item["bitrate"] = bitrate
+            else:
+                item.update(_deliver(a["path"], fmt))
             songs.append(item)
         return {"songs": songs, "seconds": round(time.time() - start, 2), "model": DIT_MODEL}
     finally:
