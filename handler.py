@@ -20,6 +20,11 @@ Request  (POST /run or /runsync, body {"input": {...}}):
                        same take, made from the model's full-quality output
                        (not from the MP3). Key is the MP3 key with .wav.  (default False)
   mp3_bitrate    str   "128k" | "192k" | "256k" | "320k"      (default "128k")
+  shift          float 1.0-5.0; ACE-Step recommends 3.0 for turbo (default env, 1.0)
+  source_key     str   R2 key of a customer's own demo, "uploads/<name>.mp3" (or
+                       wav, flac, m4a, ogg). When set, the song is rebuilt around
+                       the demo, and the song length follows the demo.
+  source_strength float 0.0-1.0; higher stays closer to the demo (default 0.8)
 
 Response:
   {"songs": [{"seed": 123, "format": "mp3", "key": "...", "url": "...",
@@ -29,10 +34,12 @@ Response:
 
 import base64
 import os
+import re
 import shutil
 import subprocess
 import time
 import uuid
+import wave
 
 import runpod
 
@@ -44,6 +51,10 @@ LM_BACKEND = os.environ.get("LM_BACKEND", "pt")                     # "pt" avoid
 DEFAULT_THINKING = os.environ.get("DEFAULT_THINKING", "true").lower() == "true"
 MAX_BATCH = int(os.environ.get("MAX_BATCH", "4"))
 MAX_DURATION = float(os.environ.get("MAX_DURATION", "300"))
+# Set DEFAULT_SHIFT=3.0 on the endpoint to switch every song over once it wins the listening test.
+DEFAULT_SHIFT = float(os.environ.get("DEFAULT_SHIFT", "1.0"))
+MAX_SOURCE_MB = float(os.environ.get("MAX_SOURCE_MB", "25"))
+MIN_SOURCE_SECONDS = 5.0
 
 # Optional Cloudflare R2 upload (keeps responses small). If unset, audio is returned as base64.
 R2_ENDPOINT = os.environ.get("R2_ENDPOINT")          # https://<account>.r2.cloudflarestorage.com
@@ -108,6 +119,9 @@ CKPT_DIR = _prepare_checkpoints()
 from acestep.handler import AceStepHandler            # noqa: E402
 from acestep.llm_inference import LLMHandler          # noqa: E402
 from acestep.inference import GenerationParams, GenerationConfig, generate_music  # noqa: E402
+from acestep.constants import TASK_INSTRUCTIONS       # noqa: E402
+
+COVER_INSTRUCTION = TASK_INSTRUCTIONS["cover"]
 
 try:  # make sure the main unified repo (vae, text encoder, turbo) is present
     from acestep.model_downloader import ensure_main_model
@@ -179,6 +193,45 @@ def _deliver_pair(master, job_dir, bitrate, with_wav):
     return out
 
 
+# Only files the site put in uploads/. Never a web address, never another customer's song.
+SOURCE_KEY = re.compile(r"uploads/[A-Za-z0-9_-]{8,80}\.(mp3|wav|flac|m4a|ogg)")
+
+
+class SourceError(Exception):
+    """A problem with the uploaded demo, worded so the customer can read it."""
+
+
+def _fetch_source(key, job_dir):
+    """Download a customer's demo and turn it into a plain WAV the model can read."""
+    if not R2:
+        raise SourceError("Demo uploads are not set up on this worker.")
+    if not isinstance(key, str) or not SOURCE_KEY.fullmatch(key):
+        raise SourceError("That demo file name is not valid.")
+    raw = os.path.join(job_dir, "demo_in." + key.rsplit(".", 1)[1])
+    wav = os.path.join(job_dir, "demo.wav")
+    try:
+        size = R2.head_object(Bucket=R2_BUCKET, Key=key)["ContentLength"]
+    except Exception as e:
+        print(f"[LAF] demo lookup failed: {e}", flush=True)
+        raise SourceError("We could not find that demo. Please upload it again.")
+    if size > MAX_SOURCE_MB * 1024 * 1024:
+        raise SourceError(f"That demo is too big. The limit is {MAX_SOURCE_MB:g} MB.")
+    R2.download_file(R2_BUCKET, key, raw)
+    try:
+        # The whitelists stop a disguised playlist from making ffmpeg open other files.
+        _ffmpeg(["-protocol_whitelist", "file", "-format_whitelist", "mp3,wav,flac,mov,ogg",
+                 "-i", raw, "-vn", "-map", "0:a:0", "-t", str(MAX_DURATION),
+                 "-ar", "48000", "-ac", "2", "-codec:a", "pcm_s16le", wav])
+        with wave.open(wav, "rb") as w:
+            seconds = w.getnframes() / w.getframerate()
+    except (subprocess.SubprocessError, wave.Error, EOFError, OSError) as e:
+        print(f"[LAF] demo could not be read: {e}", flush=True)
+        raise SourceError("We could not read that demo. Please try an MP3 or WAV file.")
+    if seconds < MIN_SOURCE_SECONDS:
+        raise SourceError(f"That demo is too short. It needs at least {MIN_SOURCE_SECONDS:g} seconds.")
+    return wav, seconds
+
+
 def _deliver(path, fmt):
     if R2:
         key = f"songs/{uuid.uuid4().hex}.{fmt}"
@@ -212,6 +265,10 @@ def handler(job):
     rewrite = bool(inp.get("rewrite_caption", False))
     steps = int(inp.get("steps", 8 if IS_TURBO else 48))
     seed = int(inp.get("seed", -1))
+    shift = min(5.0, max(1.0, float(inp.get("shift") or DEFAULT_SHIFT)))
+    source_key = inp.get("source_key")
+    strength = inp.get("source_strength")
+    strength = 0.8 if strength is None else min(1.0, max(0.0, float(strength)))
 
     params = GenerationParams(
         caption=caption,
@@ -221,6 +278,7 @@ def handler(job):
         keyscale=inp.get("keyscale", ""),
         seed=seed,
         inference_steps=steps,
+        shift=shift,
         thinking=thinking,
         use_cot_caption=rewrite,   # off by default: keep the customer's style text as written
     )
@@ -235,6 +293,15 @@ def handler(job):
     os.makedirs(job_dir, exist_ok=True)
     start = time.time()
     try:
+        if source_key:
+            try:
+                params.src_audio, demo_seconds = _fetch_source(source_key, job_dir)
+            except SourceError as e:
+                return {"error": str(e)}
+            params.task_type = "cover"      # ACE-Step skips the LM planner for this task
+            params.instruction = COVER_INSTRUCTION
+            params.audio_cover_strength = strength
+            params.duration = demo_seconds
         result = generate_music(DIT, LLM, params, config, save_dir=job_dir)
         if not result.success:
             return {"error": result.error or "generation failed"}
@@ -247,7 +314,8 @@ def handler(job):
             else:
                 item.update(_deliver(a["path"], fmt))
             songs.append(item)
-        return {"songs": songs, "seconds": round(time.time() - start, 2), "model": DIT_MODEL}
+        return {"songs": songs, "seconds": round(time.time() - start, 2), "model": DIT_MODEL,
+                "shift": shift, "from_demo": bool(source_key)}
     finally:
         shutil.rmtree(job_dir, ignore_errors=True)
 
