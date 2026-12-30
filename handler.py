@@ -25,6 +25,10 @@ Request  (POST /run or /runsync, body {"input": {...}}):
                        wav, flac, m4a, ogg). When set, the song is rebuilt around
                        the demo, and the song length follows the demo.
   source_strength float 0.0-1.0; higher stays closer to the demo (default 0.8)
+  source_tune    float 0.0-1.0; starts the song from the demo's own sound instead of
+                       pure noise. 0 = ignore, 1 = nearly the demo itself (default 0)
+  language       str   sung language, e.g. "en"; "unknown" lets the engine guess
+                       (default env, "unknown")
 
 Response:
   {"songs": [{"seed": 123, "format": "mp3", "key": "...", "url": "...",
@@ -42,6 +46,7 @@ import uuid
 import wave
 
 import runpod
+import torch
 
 # ---------------------------------------------------------------- settings
 PROJECT_ROOT = os.environ.get("ACESTEP_PROJECT_ROOT", "/opt/ace-step")
@@ -53,6 +58,7 @@ MAX_BATCH = int(os.environ.get("MAX_BATCH", "4"))
 MAX_DURATION = float(os.environ.get("MAX_DURATION", "300"))
 # Set DEFAULT_SHIFT=3.0 on the endpoint to switch every song over once it wins the listening test.
 DEFAULT_SHIFT = float(os.environ.get("DEFAULT_SHIFT", "1.0"))
+DEFAULT_LANGUAGE = os.environ.get("DEFAULT_LANGUAGE", "unknown")
 MAX_SOURCE_MB = float(os.environ.get("MAX_SOURCE_MB", "25"))
 MIN_SOURCE_SECONDS = 5.0
 
@@ -270,6 +276,11 @@ def handler(job):
     strength = inp.get("source_strength")
     strength = 0.8 if strength is None else min(1.0, max(0.0, float(strength)))
 
+    tune = min(1.0, max(0.0, float(inp.get("source_tune") or 0.0)))
+    language = str(inp.get("language") or DEFAULT_LANGUAGE).strip().lower()
+    if not re.fullmatch(r"[a-z]{2,3}|unknown", language):
+        language = "unknown"
+
     params = GenerationParams(
         caption=caption,
         lyrics=inp.get("lyrics", ""),
@@ -279,6 +290,8 @@ def handler(job):
         seed=seed,
         inference_steps=steps,
         shift=shift,
+        vocal_language=language,
+        use_cot_language=(language == "unknown"),   # a chosen language is never overridden
         thinking=thinking,
         use_cot_caption=rewrite,   # off by default: keep the customer's style text as written
     )
@@ -301,8 +314,15 @@ def handler(job):
             params.task_type = "cover"      # ACE-Step skips the LM planner for this task
             params.instruction = COVER_INSTRUCTION
             params.audio_cover_strength = strength
+            params.cover_noise_strength = tune
             params.duration = demo_seconds
-        result = generate_music(DIT, LLM, params, config, save_dir=job_dir)
+        if seed != -1:
+            torch.manual_seed(seed)     # the planner draws from here; same seed, same plan
+        try:
+            result = generate_music(DIT, LLM, params, config, save_dir=job_dir)
+        finally:
+            if seed != -1:
+                torch.seed()            # back to random for the next customer
         if not result.success:
             return {"error": result.error or "generation failed"}
         songs = []
