@@ -8,6 +8,10 @@ Request  (POST /run or /runsync, body {"input": {...}}):
   caption        str   style/genre/vocal description (required)
   lyrics         str   lyrics, or "[Instrumental]"           (default "")
   duration       float seconds, 10-600; <=0 lets model pick   (default 120)
+                       Long lyrics stretch it: about 1.4 sung words a second plus
+                       10 s, rounded up to 10 s, up to MAX_DURATION. The length
+                       used comes back as "duration".
+  stretch_for_lyrics bool  turn that stretch off with false       (default True)
   bpm            int   optional
   keyscale       str   optional, e.g. "A minor"
   seed           int   -1 = random                            (default -1)
@@ -56,6 +60,9 @@ LM_BACKEND = os.environ.get("LM_BACKEND", "pt")                     # "pt" avoid
 DEFAULT_THINKING = os.environ.get("DEFAULT_THINKING", "true").lower() == "true"
 MAX_BATCH = int(os.environ.get("MAX_BATCH", "4"))
 MAX_DURATION = float(os.environ.get("MAX_DURATION", "300"))
+# About how many lyric words a song can sing per second before lines start getting skipped.
+# From LAF's own ratings (Dec 2026): ~165 words in 120 s sang clean, ~215+ skipped lines.
+WORDS_PER_SECOND = float(os.environ.get("WORDS_PER_SECOND", "1.4"))
 # Set DEFAULT_SHIFT=3.0 on the endpoint to switch every song over once it wins the listening test.
 DEFAULT_SHIFT = float(os.environ.get("DEFAULT_SHIFT", "1.0"))
 DEFAULT_LANGUAGE = os.environ.get("DEFAULT_LANGUAGE", "unknown")
@@ -247,6 +254,24 @@ def _deliver(path, fmt):
         return {"audio_b64": base64.b64encode(f.read()).decode()}
 
 
+def _sung_words(lyrics):
+    """Count the words that get sung: [Verse]-style tags don't count."""
+    body = re.sub(r"\[[^\]]*\]", " ", lyrics or "")
+    return len(body.split())
+
+
+def _stretch_for_lyrics(duration, lyrics):
+    """Give long lyrics enough time to be sung, so lines don't get dropped."""
+    if duration <= 0:
+        return duration
+    words = _sung_words(lyrics)
+    if not words:
+        return duration
+    needed = words / WORDS_PER_SECOND + 10.0
+    needed = float(-(-int(needed) // 10) * 10)      # round up to the next 10 s
+    return min(max(duration, needed), MAX_DURATION)
+
+
 # ---------------------------------------------------------------- handler
 def handler(job):
     inp = job.get("input") or {}
@@ -266,6 +291,8 @@ def handler(job):
 
     duration = float(inp.get("duration", 120))
     duration = min(duration, MAX_DURATION) if duration > 0 else -1.0
+    if inp.get("stretch_for_lyrics", True) is not False:
+        duration = _stretch_for_lyrics(duration, inp.get("lyrics", ""))
     batch = max(1, min(int(inp.get("batch_size", 1)), MAX_BATCH))
     thinking = bool(inp.get("thinking", DEFAULT_THINKING))
     rewrite = bool(inp.get("rewrite_caption", False))
@@ -335,7 +362,7 @@ def handler(job):
                 item.update(_deliver(a["path"], fmt))
             songs.append(item)
         return {"songs": songs, "seconds": round(time.time() - start, 2), "model": DIT_MODEL,
-                "shift": shift, "from_demo": bool(source_key)}
+                "shift": shift, "from_demo": bool(source_key), "duration": params.duration}
     finally:
         shutil.rmtree(job_dir, ignore_errors=True)
 
